@@ -1,5 +1,7 @@
 # Valystrum SBOM Action
 
+GitHub Action: make a CycloneDX SBOM with the official CycloneDX generators and upload it to Valystrum, where its components are matched against CVE feeds and your licence policy.
+
 Generates a **CycloneDX** SBOM with the official CycloneDX tooling and ingests it into your
 Valystrum software inventory, where components are matched against CVE feeds and surfaced
 under **SBOM & Licences**. This action is licensed under the Apache License 2.0
@@ -8,18 +10,18 @@ under **SBOM & Licences**. This action is licensed under the Apache License 2.0
 Same shape as [`valystrum/valystrum-pipeline`](https://github.com/valystrum/valystrum-pipeline):
 one step, one repository secret, HMAC-signed.
 
+
 Not on GitHub? The same SBOM upload, with the same generators, pins and request, comes for GitLab
-CI/CD ([`gitlab.com/valystrum/valystrum-gitlab-ci`](https://gitlab.com/valystrum/valystrum-gitlab-ci)),
+CI/CD ([`github.com/valystrum/valystrum-gitlab-ci`](https://github.com/valystrum/valystrum-gitlab-ci)),
 Azure Pipelines ([`github.com/valystrum/valystrum-azure-pipelines`](https://github.com/valystrum/valystrum-azure-pipelines)),
 AWS CodeBuild and CodePipeline ([`github.com/valystrum/valystrum-aws-codebuild`](https://github.com/valystrum/valystrum-aws-codebuild))
 and Google Cloud Build ([`github.com/valystrum/valystrum-cloud-build`](https://github.com/valystrum/valystrum-cloud-build)).
 
-SBOM ingest needs the Gold plan or higher. Below it, issuing a key and every signed upload are
-refused with HTTP 403 `FeatureLocked`.
-
+SBOM ingest needs the Gold plan or higher (Gold, Enterprise, or the Partner plan). Below it,
+issuing a key and every signed upload are refused with HTTP 403 `FeatureLocked`.
 
 ```yaml
-- uses: valystrum/valystrum-sbom@v1
+- uses: valystrum/valystrum-sbom@v2
   with:
     ingest-url: https://app.valystrum.io/api/v1/<org>/sbom/ingest
     ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}
@@ -41,19 +43,21 @@ curl -X POST https://app.valystrum.io/api/v1/<org>/pipeline/config \
 
 Issue it for the repository name exactly as the action sends it as `source`: by default
 `$GITHUB_REPOSITORY` (`owner/repo`). The ingest picks the key by that label, matched exactly,
-case included. Each new repository key takes one of the plan's repository slots; rotating an
-existing key does not. Gold includes 100 repositories and Enterprise is custom. From Gold, 25 more
-repositories are an add-on at €100 a month or €1,000 a year. Issuing a key for a new repository
-over the allowance is refused with HTTP 409 `QuotaExceeded` (`limitKey` `repositories`): revoke a
-key you no longer use, or add the pack.
+case included. Each new repository key, and a revoked key issued again, takes one of the plan's
+repository slots; rotating a live key does not. Gold includes 100 repositories; Enterprise and the
+Partner plan are custom. From Gold, 25 more repositories are an add-on, priced on the
+[price list](https://valystrum.com/pricing). Issuing a key for a new repository, or again for a revoked one, over the allowance is
+refused with HTTP 409 `QuotaExceeded` (`limitKey` `repositories`): revoke a key you no longer use,
+or add the pack.
 
 The response contains `webhookSecret` (`cs_wh_…`), scoped to that one repository. It is shown
 **once**. Re-running the call for the same `repo` does not rotate it unless you pass
 `{"repo": "acme/web-api", "regenerateSecret": true}`, which would 401 that repo's pipeline until
 it's updated with the new secret. Other repos' keys are unaffected either way. The exception is a
 revoked key: issuing again for that repository, in the dashboard or with the call above, brings
-its key back with a new secret (shown once), without `regenerateSecret`. The old secret stays
-refused, so put the new one in `CS_WEBHOOK_SECRET`.
+its key back with a new secret (shown once), without `regenerateSecret`, and takes a repository
+slot again, since revoking it returned its slot. The old secret stays refused, so put the new one
+in `CS_WEBHOOK_SECRET`.
 
 Each repo's key can be revoked independently (`DELETE /api/v1/<org>/pipeline/config/<keyId>`)
 without touching any other repo, and `GET /api/v1/<org>/pipeline/config` lists every active key
@@ -65,10 +69,13 @@ If the repository is renamed or moved to another owner, `$GITHUB_REPOSITORY` cha
 key no longer matches. Rebind the key instead of issuing a new one:
 `PATCH /api/v1/<org>/pipeline/config/<keyId>` with `{"repo": "owner/new-name"}`, from a signed-in
 admin session. The secret stays the same, so `CS_WEBHOOK_SECRET` needs no change. The dashboard
-cannot rebind a key. If the new name ever had a key of its own, revoked or not, the rebind fails:
-issue a key for the new name in step 1 instead and put its secret in `CS_WEBHOOK_SECRET`. Later
-uploads go under the new name; the components uploaded under the old `source` stay under that
-label (see [Removing what is gone](#removing-what-is-gone)).
+cannot rebind a key. If the new name ever had a key of its own, revoked or not, the rebind is
+refused with HTTP 409 (`owner/new-name already has a CI key. Use that repository's own key, or, if
+it was revoked, re-issue it with POST /pipeline/config { "repo": "owner/new-name" }.`): use that
+key, or issue a key for the new name in step 1 (a revoked one comes back with a new secret and
+takes a repository slot), and put its secret in `CS_WEBHOOK_SECRET`. Later uploads go under the
+new name; the components uploaded under the old `source` stay under that label (see [Removing what
+is gone](#removing-what-is-gone)).
 
 Always pass `repo`: a call without it is refused with HTTP 400. Every key signs for one
 repository, and an upload is checked against its own repository's key alone. An older key issued
@@ -95,10 +102,10 @@ Node steps with your project's own setup (see [What the runner needs](#what-the-
 | `ingest-url` | yes | none | `https://app.valystrum.io/api/v1/<org>/sbom/ingest` |
 | `ingest-secret` | yes | none | CI secret (`cs_wh_…`) from step 1 |
 | `path` | no | `.` | Directory to scan for manifests |
-| `ecosystem` | no | `auto` | `auto`, or a space-separated subset of `npm python go maven` |
+| `ecosystem` | no | `auto` | `auto`, or a space-separated subset of `npm python go maven` (`npm` also reads Yarn and pnpm projects) |
 | `source` | no | `owner/repo` (`GITHUB_REPOSITORY`) | Label the components are grouped under in the inventory. It also selects the CI key: it must equal the `repo` the key was issued for, and no other key is tried |
 | `asset` | no | none | Valystrum Asset name/hostname these components belong to (see [Linking to an asset](#linking-to-an-asset)) |
-| `complete` | no | `false` | `true` when this step's SBOM is the whole of the source (see [Removing what is gone](#removing-what-is-gone)). Any value other than `true` counts as `false` |
+| `complete` | no | `false` | `true` when this step's SBOM is the whole of the source (see [Removing what is gone](#removing-what-is-gone)). Any value other than `true` counts as `false`. Valystrum honours it only for a run of the default branch: the upload names its branch and the default branch, and an upload from any other branch only adds |
 
 ## Outputs
 
@@ -119,19 +126,23 @@ manifest is present runs. For Python, the first of `poetry.lock`, `Pipfile.lock`
 
 | Manifest | Generator (pinned version, see [Pinning](#pinning)) |
 |---|---|
-| `package-lock.json` | `@cyclonedx/cyclonedx-npm` 6.0.1 |
-| `requirements.txt` / `poetry.lock` / `Pipfile.lock` | `cyclonedx-bom` (`cyclonedx-py`) 7.6.0 |
+| `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml` | `@cyclonedx/cyclonedx-npm` 7.0.1 |
+| `requirements.txt` / `poetry.lock` / `Pipfile.lock` | `cyclonedx-bom` (`cyclonedx-py`) 9.0.2 |
 | `go.mod` | `cyclonedx-gomod` 1.12.0 |
 | `pom.xml` | `cyclonedx-maven-plugin` 2.9.3 |
 
-Not yet covered: Yarn and pnpm (npm detection needs `package-lock.json`, so a project with only
-`npm-shrinkwrap.json` is not detected either), Python projects with only `pyproject.toml` or
+Not yet covered: a project with only `npm-shrinkwrap.json`, Yarn Plug'n'Play (it installs no
+`node_modules`: set `nodeLinker: node-modules` for the run), Python projects with only `pyproject.toml` or
 `uv.lock` (Python detection needs `poetry.lock`, `Pipfile.lock` or `requirements.txt`), Gradle,
 .NET, Cargo, Composer, RubyGems. Each is one more branch in the `generate` step of
 [`action.yml`](action.yml): the shape is the same for all of them.
 
-**For npm, install dependencies first.** `cyclonedx-npm` reads the installed `node_modules`
-tree, not the lockfile alone, so `npm ci` has to run before this action. The Python generator
+**For npm, Yarn and pnpm, install dependencies first.** `cyclonedx-npm` reads the installed
+`node_modules` tree, not the lockfile alone, so `npm ci`, `yarn install --frozen-lockfile` (Yarn 2 and later:
+`yarn install --immutable`) or `pnpm install --frozen-lockfile` has to run before this action. Without a
+`package-lock.json`, a `yarn.lock` or `pnpm-lock.yaml` with no `node_modules` beside it fails the action and says
+so. A workspace is read whole when `package.json` lists it (`workspaces`, as npm and Yarn do); a pnpm workspace
+(`pnpm-workspace.yaml`) gives the root package's dependencies only, and the log warns of it. The Python generator
 reads its lockfile or requirements file directly, and the Go and Maven generators resolve
 modules themselves. An SBOM with 0 components fails the action loudly rather than reporting an empty
 success.
@@ -141,12 +152,10 @@ count as well. To leave them out, set `NODE_ENV: production` in the job's `env`:
 then omits the development tree, and `npm ci` installs none. For Python, `Pipfile.lock` mode reads
 only the default packages, and `poetry.lock` mode reads every group that is not optional.
 
-**Known issue: npm packages nested under another package are not inventoried.** When npm cannot
-hoist a version to the top of `node_modules` (two versions of one package in the tree),
-`cyclonedx-npm` lists the nested copy inside its parent's entry, and Valystrum reads only the
-bill's top-level components. That version is not in the inventory: its CVEs are not matched, its
-license is not checked, and a `complete` upload neither lists nor removes it. `npm ls --all` shows
-which versions your tree nests.
+npm packages nested under another package (two versions of one package in the tree, where npm
+cannot hoist one to the top of `node_modules`) are inventoried too: the action runs `cyclonedx-npm`
+with `--flatten-components`, and Valystrum reads a component nested inside another wherever a bill
+carries one.
 
 When more than one ecosystem is detected, the per-tool documents are merged into a single
 component list, deduplicated by `purl`.
@@ -176,7 +185,7 @@ License and vulnerability findings are far more useful when they name the thing 
 ships the dependency. Pass `asset` with the name (or hostname) of the Valystrum Asset:
 
 ```yaml
-- uses: valystrum/valystrum-sbom@v1
+- uses: valystrum/valystrum-sbom@v2
   with:
     ingest-url: https://app.valystrum.io/api/v1/acme/sbom/ingest
     ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}
@@ -194,24 +203,49 @@ the asset belongs to, and both links appear as edges on the security graph.
 ## What gets sent
 
 ```json
-{ "source": "acme/web-api", "assetRef": "Checkout API", "complete": true, "sbom": { "bomFormat": "CycloneDX", "components": [ … ] } }
+{ "source": "acme/web-api", "assetRef": "Checkout API", "complete": true, "sequence": 18934526117, "committedAt": "2026-10-28T09:12:44+01:00", "branch": "main", "defaultBranch": "main", "repositoryProvider": "github", "repositoryId": "623457812", "sbom": { "bomFormat": "CycloneDX", "components": [ … ] } }
 ```
 
-(`assetRef` only when `asset` is set, `complete` only when the input is `true`.)
+(`assetRef` only when `asset` is set. `complete` only when the input is `true`, and with it
+`sequence`, the run's `github.run_id`, and `committedAt`, the checked-out commit's time, which the
+step reads with `git` and leaves out when it finds no Git checkout. They put complete uploads in
+order: see [Removing what is gone](#removing-what-is-gone). With `complete` also `branch`, the
+branch the run built (a pull request's head branch), and `defaultBranch`, the repository's default
+branch as the run's event names it, or else as `git` reads it from `origin`, each left out when
+unknown.)
+
+When `source` is the repository, as by default, the upload also names the repository's host and
+GitHub's own id for it: `repositoryProvider` (`github`) and `repositoryId` (`github.repository_id`,
+which a rename keeps), with nothing to set. With Valystrum v0.50.0 and later the upload is filed
+under the repository's GitHub record, the one the GitHub connector lists, never another host's
+record of the same name. The id only confirms a record that already holds it under that name and
+never renames one: a renamed repository is followed once the GitHub connector lists it under its new
+name, or once you rebind its key (Setup). An earlier Valystrum ignores both fields.
 
 POSTed to `ingest-url` with `X-CS-Signature: t=<unix seconds>,v1=<hex>`: HMAC-SHA256 over
 `"<t>.<raw request body>"` under your CI secret, the form the pipeline action signs
-too. The platform accepts a stamp within five minutes of its clock, and once, so every attempt,
-retries included, is signed afresh. The earlier `sha256=<hex>` form (the body alone, no stamp)
-is refused with HTTP 401. The secret authorizes SBOM ingest and the
-pipeline action's scan upload for its repository, and nothing else: it opens no route that lists
-or reads the organisation's records. An upload's answer does carry a little of them: an SBOM upload
-returns the id of the asset it linked, and a scan returns a blast-radius summary (the id of an
-asset or cloud resource whose name, or a cloud resource's external id, contains the resource name
-of the scan's top infrastructure-as-code finding, how many relations it has, and, unrelated to the
-finding, a count of the organisation's failing controls, read from at most ten failing checks, and
-the codes of up to five of them).
-Both go to whoever holds the secret.
+too. The platform accepts a stamp within five minutes of its clock, and once (while its shared
+store is unreachable, once on each of its app servers), so every attempt, retries included, is
+signed afresh. The earlier `sha256=<hex>` form (the body alone, no stamp) is refused with HTTP 401.
+Valystrum answers HTTP 201 with the counts the outputs read, or HTTP 200 with `ingested` and
+`removed` at `0` and a `skipped` reason when it ignored a complete upload from an older run. A
+complete upload from another branch than the default one is answered with HTTP 201, `removed` at
+`0` and a `skipped` reason, and the step logs that reason.
+
+The secret signs, for its repository alone, the SBOM upload and three calls to the scan endpoint:
+the pipeline action's scan upload, its note that a branch was deleted (after which the default
+branch's next scan resolves the findings no other branch still holds), and the question of which
+commit of a branch Valystrum last scanned (Valystrum's GitLab, Azure Pipelines, AWS CodeBuild and
+Google Cloud Build integrations ask it when their CI names no earlier commit, so a push of several
+commits is read whole). It opens no route that lists or reads the organisation's records. The
+answers do carry a little of them: an SBOM upload returns
+whether it linked its components to an asset; a scan returns a blast-radius summary (whether an
+asset or cloud resource whose name, or a cloud resource's external id, contains the resource name of
+the scan's top infrastructure-as-code finding, how many relations it has, and how many failing
+controls are linked to it, with the codes of up to five); a branch's deletion returns how many
+findings it touched; and the last-scan question returns that commit's hash. None of them returns
+the id of a record it matched (a scan's answer carries its own scan's id). All of them go to
+whoever holds the secret.
 
 Valystrum keeps `name`, `version`, `purl`-derived ecosystem and license per component. Ingest
 upserts on `(org, name, version, source)`, so re-running a workflow is idempotent and retries
@@ -222,7 +256,11 @@ a vulnerable component shows as soon as the upload lands, with or without `compl
 CVE match adds the records Valystrum does not hold yet. It also closes a match, with or without
 `complete`, when OSV's advisory no longer lists the package as affected (withdrawn or corrected):
 its finding is noted "Resolved by the SBOM scan of &lt;day&gt;: OSV no longer lists this package
-as affected by this CVE: the advisory was withdrawn or corrected", and the component stays.
+as affected by this CVE: the advisory was withdrawn or corrected", and the component stays. When
+OSV gives an advisory a CVE number, a match Valystrum kept under the advisory's earlier id (a GitHub
+advisory id, for example) closes as a duplicate once the finding under the CVE number is open: it
+is noted "Resolved by the SBOM scan of &lt;day&gt;: OSV now names this advisory by its CVE id, and
+the finding under that id stays open", and the component stays.
 
 ## Licences
 
@@ -233,15 +271,23 @@ policy flags raise a Finding (one per `source` per license, not one per package)
 risk register and remediation like any other finding. The default policy scores an unrecognised
 license high rather than waving it through, so it surfaces for a decision.
 
-Only the npm and Maven generators report licenses. `cyclonedx-gomod` detects none unless it is
-asked to (the action does not pass `-licenses`), and `cyclonedx-py` reading `requirements.txt`,
-`poetry.lock` or `Pipfile.lock` has no package metadata to read them from. Go and Python
-components therefore arrive with no license, which counts as unknown. Under the default policy,
-each such source raises one high finding, "An unrecognised license in &lt;source&gt; (N
-components)", marked for legal review. An allow list cannot clear it, because there is no license
-id to list. If you accept that, lower the risk of the unknown category in your license policy (it
-then applies to every unrecognised license, npm and Maven included), or review those components
-by hand.
+The npm, Maven and Go generators report licenses (the action runs `cyclonedx-gomod` with
+`-licenses`, which reads each module's license from its source). `cyclonedx-py` reading
+`requirements.txt`, `poetry.lock` or `Pipfile.lock` has no package metadata to read them from, so
+Python components arrive with no license, as does any component whose generator found none. Such a
+component counts as "license not reported": shown in the inventory, but not an unrecognised license,
+so it raises no finding and asks for no legal review. That holds in every ecosystem: a package that
+declares no license at all, whether your own in-house package or a third-party package published
+without one, also counts as license not reported and raises no finding. Open **licence not
+reported** in the licence list on **SBOM & Licences** and look through its components for any you
+did not write. A license the generator did report and Valystrum does not recognise is still scored
+as unknown (high by default).
+
+A source uploaded before Valystrum counted a missing license as not reported may still hold the
+finding "An unrecognised license in &lt;source&gt; (N components)" for components that reported
+none, Go modules and Python packages among them. The source's next complete upload closes it, and
+so does saving the licence policy on **SBOM & Licences** (**Save the policy**, for an organisation
+admin), which re-scores every source at once. An upload without `complete` leaves it open.
 
 ## Removing what is gone
 
@@ -249,10 +295,17 @@ By default an upload only adds and updates: a component the SBOM no longer lists
 inventory with its findings. Set `complete: true` when the step's SBOM is the whole of its
 `source` (one workflow, one step per source). Valystrum then removes the source's components
 the SBOM no longer lists and resolves their CVE matches (their register findings close with
-them), and closes the licence findings of every licence the SBOM no longer carries, each noted
+them), and closes the licence findings of every licence no remaining component carries, each noted
 with the upload's day in Europe/Amsterdam (for example "Fixed: not found by the SBOM scan of
 28 Oct 2026"). A CVE that still affects the version the SBOM now lists (for example after a
-minor upgrade) stays open as the same finding, its title then naming the new version.
+minor upgrade) stays open as the same finding, its title then naming the new version, and so does
+one whose package the SBOM lists at a version Valystrum cannot compare with the advisory (`4.17.x`,
+`latest`), its fix then unknown.
+
+A complete upload replaces only the ecosystems it lists. When a generator did not run (its
+manifest moved, or `ecosystem` left it out), that ecosystem's components and their findings stay
+as they were, since the SBOM says nothing about them. A licence the SBOM does not report leaves
+the one Valystrum holds for the component, so its licence finding stays open too.
 
 A person's verdict wins: a finding marked accepted risk or false positive stays as it is, and a
 finding a person reopened stays open until the problem is seen again and a later upload no
@@ -261,16 +314,18 @@ stays open until a person closes it). When a finding closes, its open remediatio
 ready for verification, never to closed (a person verifies and closes them), and on a plan with
 remediation their Jira issue or ServiceNow record gets the same note as a comment. A flagged
 licence that comes back on a later upload reopens its finding and takes its items waiting for
-verification back to in progress. A package that comes back is a new component, and its CVEs
-raise new findings at once, from the CVE records Valystrum already holds (the nightly CVE match
-adds the ones it does not hold yet).
+verification back to in progress. A package that comes back at the same version takes back its
+earlier CVE findings at once, from the CVE records Valystrum already holds: one that was closed
+reopens, and one a person accepted or marked a false positive keeps that verdict. At another
+version it is a new component, and its CVEs raise new findings (the nightly CVE match adds the
+ones Valystrum does not hold yet).
 
 Leave `complete` off when several steps or workflows upload parts of one source: every upload
-would remove the others' components. That holds for any split of one `source`: modules each
-scanned with its own `path`, ecosystems each scanned in a step of its own with its own
-`ecosystem` (or a step whose `ecosystem` is narrower than earlier uploads), or a step plus a
-paste under the same label in **SBOM & Licences**, **Upload an SBOM**, whose tick box sends
-`complete` too. Detection looks only in `path` itself, not in its subdirectories, so one step at
+would remove the others' components. That holds for any split of one `source` within an
+ecosystem: modules each scanned with its own `path`, or a step plus a paste under the same label
+in **SBOM & Licences**, **Upload an SBOM**, whose tick box sends `complete` too. Steps that each
+scan an ecosystem of their own (their own `ecosystem`) can each send `complete`, since a complete
+upload replaces only the ecosystems it lists. Detection looks only in `path` itself, not in its subdirectories, so one step at
 the repository root does not see a module's manifest. A monorepo has two ways to remove what is
 gone. Give each module its own `source` (for example `acme/mono/billing`) and issue a CI key for
 exactly that label in step 1 (each label takes a repository slot and has its own secret), then
@@ -296,14 +351,34 @@ install that skipped it, and development packages that `npm ci --omit=dev` left 
 findings as fixed, though your project still depends on it. Send `complete` only from a job whose
 full install ran before this step.
 
-With `complete`, the last upload wins: the platform does not know which branch or commit a bill
-comes from. Send the complete upload from the default branch only. A pull request or
-feature-branch run under the same `source` replaces the inventory with that branch's
-dependencies, and the next default-branch run puts them back, closing and raising findings on
-the way. Keep runs in order with a `concurrency` group (for example
-`concurrency: { group: "sbom-${{ github.repository }}", cancel-in-progress: false }`; the quotes
-keep YAML from reading the braces as the mapping's end), so an older run that finishes late
-cannot put an older set back.
+With `complete`, the upload of the newest run wins: the action sends the run's number
+(`github.run_id`, which grows with every run of the repository, and which a re-run keeps) and the
+commit's time, and Valystrum ignores a complete upload from an older run that finishes after a
+newer one (the step logs that it was ignored, and ingests nothing). Re-running an older run after a
+newer one has uploaded is ignored too; re-running the newest one is taken. This needs Valystrum
+v0.22.0 or later and v2.0.0 of this action or later: an older Valystrum accepts the run's
+number and the commit's time but ignores them, and v1.2 sends neither, so the last complete upload
+to arrive replaces the set. Valystrum checks a complete upload's place in that order when it
+arrives, before it ingests the bill, so two complete uploads of one source that arrive at the same
+moment can still finish in either order. Keep the example's `concurrency` group (or give your own
+workflow one): it runs one repository's SBOM workflow one run at a time.
+
+With `complete`, the action sends the branch the run built and the repository's default branch,
+and Valystrum takes the upload as the whole source only when the two are the same. A pull request
+or feature-branch run under the same `source` adds its components and removes none, and the step
+logs why, so that branch's dependencies never replace the default branch's. Send the complete
+upload from the default branch, as the example does. A run whose event names no repository (a
+`schedule` run) reads the default branch from `origin` with `git`, which needs the checkout's
+credentials (`actions/checkout` keeps them unless `persist-credentials: false`); without them the
+upload only adds.
+
+Rotating the repository's key (step 1 with `regenerateSecret`, issuing it again under **Settings →
+CI pipeline keys**, or issuing a revoked key again) or rebinding it to a new name starts the order
+again: the next complete upload is taken whatever its number. Each CI system numbers its runs its
+own way (GitLab's pipeline ids and Azure Pipelines' build ids run far below GitHub's run ids), so
+when a source's complete uploads move to another CI system under the same key, and the new system's
+numbers run lower, every complete upload from it is ignored as older. When you move, rotate the key
+and put the new secret in the new system.
 
 Besides a complete upload, only a person removes components. A source no longer uploaded (a
 renamed `source`, an archived repository, a module that left the monorepo) keeps its components
@@ -328,8 +403,8 @@ The action pins each generator to an exact release and checks it before it runs:
 
 | Generator | Version | How it and everything it installs are locked |
 |---|---|---|
-| `@cyclonedx/cyclonedx-npm` | 6.0.1 | its whole tree from [`locks/cyclonedx-npm/`](locks/cyclonedx-npm/package-lock.json) (`npm ci --ignore-scripts`: no install script runs), each package by its SHA-512, fetched through your npm registry; nothing is resolved |
-| `cyclonedx-bom` | 7.6.0 | its whole tree from [`locks/cyclonedx-py/requirements.txt`](locks/cyclonedx-py/requirements.txt) (`pip --require-hashes --no-deps --only-binary=:all:`: wheels only, so no package's build code runs), each wheel by its SHA-256, in a virtual environment; nothing is resolved |
+| `@cyclonedx/cyclonedx-npm` | 7.0.1 | its whole tree from [`locks/cyclonedx-npm/`](locks/cyclonedx-npm/package-lock.json) (`npm ci --ignore-scripts`: no install script runs), each package by its SHA-512, fetched through your npm registry; nothing is resolved |
+| `cyclonedx-bom` | 9.0.2 | its whole tree from [`locks/cyclonedx-py/requirements.txt`](locks/cyclonedx-py/requirements.txt) (`pip --require-hashes --no-deps --only-binary=:all:`: wheels only, so no package's build code runs), each wheel by its SHA-256, in a virtual environment; nothing is resolved |
 | `cyclonedx-gomod` | 1.12.0 | `go run` at that version builds from the module's own `go.sum`, every module checked against Go's checksum database (sum.golang.org); it declares `go 1.26.0`, so it needs Go 1.26 or later (see [What the runner needs](#what-the-runner-needs)) |
 | `cyclonedx-maven-plugin` | 2.9.3 | the plugin's version fixes every dependency's version, each checked against the repository's checksums (`--strict-checksums`) |
 
@@ -357,14 +432,14 @@ generators and their whole trees too. If you copy the action into your own repos
 generated from the pinned versions and are not edited by hand: npm's with
 `npm install --package-lock-only --ignore-scripts`, without the optional validators, and
 Python's with `uv pip compile --universal --generate-hashes --only-binary :all:`, keeping the
-Linux wheels' hashes. Pin this action itself by commit SHA rather than `@v1` if you need it to
+Linux wheels' hashes. Pin this action itself by commit SHA rather than `@v2` if you need it to
 stay the same across runs.
 
 ### Upgrading from v1.1
 
 Up to v1.1 this action was published as `valystrum/sbom-action`; from v1.2 it is `valystrum/valystrum-sbom`. To move,
-change `uses: valystrum/sbom-action@v1` to `uses: valystrum/valystrum-sbom@v1`: the inputs are the same, plus
-`complete`. `@v1` follows the newest v1 release. v1.2 is for Valystrum v0.21.0 and later, which app.valystrum.io runs.
+change `uses: valystrum/sbom-action@v1` to `uses: valystrum/valystrum-sbom@v2`: the inputs are the same, plus
+`complete`. `@v2` follows the newest v2 release, and `@v1` stays on v1.2, which is for Valystrum v0.21.0 and later.
 What a workflow still on `valystrum/sbom-action@v1` (v1.1) sees:
 
 - No `complete` input and no `removed` output. A workflow that sets `complete`, as
@@ -377,26 +452,45 @@ What a workflow still on `valystrum/sbom-action@v1` (v1.1) sees:
 - Python runs through `pipx`. v1.2 needs `python3` with `venv` instead, which GitHub's runners
   have; check a self-hosted runner before you move.
 
+With Valystrum v0.27.0 and later, a complete upload from v1.2 or v1.1 names no branch, so it adds
+its components and removes none (the step logs why): move to `@v2` to remove what
+is gone again.
+
+Some of what this README describes needs Valystrum v0.22.0 or later. With an older Valystrum:
+
+- Complete uploads are not put in order by run: the last to arrive replaces the set (see
+  [Removing what is gone](#removing-what-is-gone)).
+- A component with no license counts as an unrecognised license, which the default policy flags (see
+  [Licences](#licences)).
+- A component nested inside another is not read. This action runs the npm generator with `--flatten-components`, so
+  its npm bills carry none.
+- An SBOM upload's answer carries the id of the asset it linked, not whether it linked one.
+- Rebinding a key to a name that ever had a key of its own fails with HTTP 500 instead of the HTTP 409 in
+  [Setup](#setup), and issuing a revoked key again is not refused over the repository allowance.
+- The CI secret signs the SBOM upload and the scan upload only: the scan endpoint takes no note of a deleted branch
+  and answers no question about the last scanned commit (see [What gets sent](#what-gets-sent)).
+
 [CHANGELOG.md](CHANGELOG.md) lists what each release changes.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
-| `No supported manifest found` | No recognised manifest in `path`: check `path` (subdirectories are not searched), or that `actions/checkout` ran |
+| `No supported manifest found` | No recognised manifest in `path` for the ecosystems the step runs: check `path` (subdirectories are not searched), that `actions/checkout` ran, and that `ecosystem` is `auto` or names the ecosystem of a manifest that is there, space-separated (`npm go`, not `npm,go`) |
 | `SBOM has 0 components` | Dependencies were not installed before the action |
 | `ingest-secret is empty` | The run cannot read the secret the workflow names: check its name (`CS_WEBHOOK_SECRET`). Runs for pull requests from forks, and runs Dependabot starts, get no Actions secrets |
-| `npm-ls exited with errors` | `node_modules` has extraneous/invalid packages. The action passes `--ignore-npm-errors`; if you see this, you are on an older tag; re-pin to `@v1` |
+| `npm-ls exited with errors` | `node_modules` has extraneous/invalid packages. The action passes `--ignore-npm-errors`; if you see this, you are on an older tag; re-pin to `@v2` |
 | `requires go >= 1.26.0` | The runner's Go is older than 1.26 and `GOTOOLCHAIN` is `local`, so `cyclonedx-gomod` 1.12.0 cannot build: put Go 1.26 or later on the runner (see [What the runner needs](#what-the-runner-needs)) |
-| HTTP 409 `QuotaExceeded` when issuing a key | Every repository slot of the plan is taken (Gold: 100). Revoke a key you no longer use, or add the 25 extra repositories add-on. Rotating or rebinding a key never needs a slot |
+| HTTP 409 `QuotaExceeded` when issuing a key | Every repository slot of the plan is taken (Gold: 100). Revoke a key you no longer use, or add the 25 extra repositories add-on. Rotating or rebinding a live key never needs a slot; issuing a revoked key again does |
 | HTTP 400 `No valid components found in SBOM payload` | No component in the SBOM has both a name and a version, so nothing could be stored (the action's own 0-component check counts components with or without a version) |
 | HTTP 400 `Invalid SBOM body (complete must be true or false)` | The body's `complete` is not a boolean. The action sends only `true` or nothing |
-| HTTP 401 `Invalid signature: sign with this repository's CI key (POST /api/v1/<org>/pipeline/config creates one).` | One answer for each of these, so it tells nobody which organisations exist or which repositories have a key. The `<org>` in `ingest-url` is not your organisation's slug. Or there is no active key for the `source` label: step 1 was never run for this repo, its key was revoked (issue it again in step 1 for a new secret), or `source` names something other than the repo the key was issued for (case included), or the repository was renamed or transferred: rebind its key with `PATCH /api/v1/<org>/pipeline/config/<keyId>` and `{"repo": "owner/new-name"}` (no organisation-wide key stands in). Or a wrong or rotated secret in `CS_WEBHOOK_SECRET`, or another repository's (for example one shared as a GitHub organisation secret); `source` names another repository or monorepo module with a key of its own, so that key was checked (a module step needs its own module's secret); or a commit pinned from before the stamped signature, which sends the refused `sha256=` form (re-pin to `@v1`) |
+| HTTP 401 `Invalid signature: sign with this repository's CI key (POST /api/v1/<org>/pipeline/config creates one).` | One answer for each of these, so it tells nobody which organisations exist or which repositories have a key. The `<org>` in `ingest-url` is not your organisation's slug. Or there is no active key for the `source` label: step 1 was never run for this repo, its key was revoked (issue it again in step 1 for a new secret; it takes a repository slot again), or `source` names something other than the repo the key was issued for (case included), or the repository was renamed or transferred: rebind its key with `PATCH /api/v1/<org>/pipeline/config/<keyId>` and `{"repo": "owner/new-name"}` (no organisation-wide key stands in). Or a wrong or rotated secret in `CS_WEBHOOK_SECRET`, or another repository's (for example one shared as a GitHub organisation secret); `source` names another repository or monorepo module with a key of its own, so that key was checked (a module step needs its own module's secret); or a commit pinned from before the stamped signature, which sends the refused `sha256=` form (re-pin to `@v2`) |
 | HTTP 401 `Signature timestamp outside the five-minute window` | The runner's clock is off by more than five minutes; the signature is stamped with `date +%s` |
 | HTTP 401 `Signature already used` | The same signed request was sent twice; each attempt, retries included, signs afresh, so this only happens on a manual replay |
 | HTTP 403 `FeatureLocked` | The organisation is below the Gold plan |
 | HTTP 403 `Organization is suspended` | The organisation is suspended; machine ingest stops with the dashboard |
 | HTTP 413 | SBOM over 8 MB: narrow `path`, or split the workflow per module (and leave `complete` off for the split uploads, or give each module its own `source`) |
-| Components keep disappearing and coming back | Several uploads of one source set `complete: true` (split by `path`, by `ecosystem`, or a dashboard upload under the same label), so each removes the others' components: set it only on a single upload that carries the whole source. Runs from another branch, or an older run that finishes late, do the same (see [Removing what is gone](#removing-what-is-gone)) |
+| Components keep disappearing and coming back | Several uploads of one source set `complete: true` (split by `path`, by `ecosystem`, or a dashboard upload under the same label), so each removes the others' components: set it only on a single upload that carries the whole source. Runs from another branch do the same, and so can two complete uploads of one source that arrive at the same moment, or an older run that finishes late with v1.2 of this action or a Valystrum before v0.22.0 (see [Removing what is gone](#removing-what-is-gone)) |
+| Notice `Valystrum: A complete upload from a later run of this source has already replaced its set: this one, from an older run, was ignored.`, with `components` and `removed` at `0` | A newer run's complete upload of this `source` reached Valystrum first, or this is a re-run of an older run: nothing to do. If every complete upload is ignored, the source's earlier complete uploads came from a CI whose run numbers ran higher: rotate the repository's key and put the new secret in the CI that uploads now (see [Removing what is gone](#removing-what-is-gone)) |
 | `complete: true` is set, but dropped packages stay listed and `removed` reads `0` (or is empty) | The platform refuses nothing when it does not honour `complete`: the upload is ingested as add-only, with no warning from it. Either a component in the SBOM has no version (the whole upload then only adds; in Python's requirements mode, a `requirements.txt` line not pinned with `==`), or the action in use is v1.1, which has no `complete` input or `removed` output (the log shows "Unexpected input(s) 'complete'"; see [Upgrading from v1.1](#upgrading-from-v11)) |
 | HTTP 429 | More than 30 uploads for the organisation in one minute, counted only once an upload's signature checks out, or more than 150 requests a minute from one address, signed or not (runners behind one NAT share an address); the action's retries back off, then the step fails |

@@ -24,13 +24,13 @@ jobs:
 
       # The CycloneDX generators walk the INSTALLED dependency tree, not the
       # lockfile alone. Install first, or the SBOM comes out empty.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.0"   # your project's Node version
           cache: npm
       - run: npm ci
 
-      - uses: valystrum/valystrum-sbom@v1
+      - uses: valystrum/valystrum-sbom@v2
         with:
           ingest-url: https://app.valystrum.io/api/v1/acme/sbom/ingest
           ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}

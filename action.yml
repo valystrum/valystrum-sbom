@@ -17,7 +17,7 @@ inputs:
     description: "Directory to scan for manifests."
     default: "."
   ecosystem:
-    description: "'auto' to detect from manifests, or a space-separated subset of: npm python go maven"
+    description: "'auto' to detect from manifests, or a space-separated subset of: npm python go maven (npm reads npm, Yarn and pnpm projects)"
     default: "auto"
   source:
     description: "Label the components are grouped under in the Valystrum SBOM inventory. Defaults to the repository name."
@@ -59,13 +59,13 @@ runs:
         TOOLS="$RUNNER_TEMP/valystrum-sbom-tools"
         rm -rf "$TOOLS" && mkdir -p "$TOOLS"
 
-        # Each generator at its newest release as of 2026-10-28, and everything it installs locked: the npm and Python
+        # Each generator at its newest release as of 2026-12-06, and everything it installs locked: the npm and Python
         # generators' whole trees from the lock files in this action's locks/ (each package by its hash), the Go
         # module's from its own go.sum through sum.golang.org, the Maven plugin's by its version and the repository's
         # checksums. Valystrum's GitLab, Azure Pipelines, AWS CodeBuild and Google Cloud Build integrations run the
         # same pins and locks.
-        CDX_NPM_VERSION="6.0.1"
-        CDX_PY_VERSION="7.6.0"
+        CDX_NPM_VERSION="7.0.1"
+        CDX_PY_VERSION="9.0.2"
         CDX_GOMOD_VERSION="1.12.0"
         CDX_MAVEN_VERSION="2.9.3"
 
@@ -76,20 +76,35 @@ runs:
           case " $ECOSYSTEM " in *" $1 "*) return 0 ;; *) return 1 ;; esac
         }
 
-        if want npm && [ -f package-lock.json ]; then
-          echo "::group::CycloneDX: npm (@cyclonedx/cyclonedx-npm $CDX_NPM_VERSION)"
-          # From its lock file: every package at its locked version and SHA-512, nothing resolved, fetched through the
-          # project's own npm registry (a mirror included).
+        # npm's own lock file, or Yarn's or pnpm's: the generator reads the tree the project's install left in
+        # node_modules, so without a package-lock.json that tree is all there is to read (Yarn Plug'n'Play leaves none).
+        NPM_LOCK=""
+        for f in package-lock.json yarn.lock pnpm-lock.yaml; do if [ -f "$f" ]; then NPM_LOCK="$f"; break; fi; done
+        if want npm && [ -n "$NPM_LOCK" ]; then
+          if [ "$NPM_LOCK" != "package-lock.json" ] && [ ! -d node_modules ]; then
+            echo "::error::$NPM_LOCK is here but node_modules is not: install the dependencies with Yarn or pnpm before this step. Yarn Plug'n'Play installs none: set nodeLinker: node-modules for this run."
+            exit 1
+          fi
+          # npm ls reads a workspace from package.json's "workspaces" (npm's and Yarn's), never from pnpm-workspace.yaml.
+          if [ "$NPM_LOCK" = "pnpm-lock.yaml" ] && [ -f pnpm-workspace.yaml ]; then
+            echo "::warning::pnpm-workspace.yaml is here: the SBOM lists the root package's dependencies only, not those of the workspace's other packages."
+          fi
+          echo "::group::CycloneDX: npm ($NPM_LOCK, @cyclonedx/cyclonedx-npm $CDX_NPM_VERSION)"
+          # The generator from its own lock file: every package at its locked version and SHA-512, nothing resolved,
+          # fetched through the project's own npm registry (a mirror included).
           mkdir -p "$TOOLS/npm" && cp "$LOCKS/cyclonedx-npm/package.json" "$LOCKS/cyclonedx-npm/package-lock.json" "$TOOLS/npm/"
           REGISTRY="$(npm config get registry)"
           (cd "$TOOLS/npm" && npm ci --silent --ignore-scripts --no-audit --no-fund --registry "$REGISTRY")
           # cyclonedx-npm walks the INSTALLED tree, not just the lockfile:
-          # the workflow must run `npm ci` before this action.
+          # the workflow must install first (npm ci, or Yarn's or pnpm's install).
           # --ignore-npm-errors: `npm ls` exits non-zero on extraneous/invalid
-          # packages (optional native deps, peer mismatches). Those are still
-          # real installed components, so report them instead of failing.
+          # packages (optional native deps, peer mismatches, and a pnpm tree,
+          # whose linked packages it finds without their devDependencies). Those
+          # are still real installed components, so report them instead of failing.
+          # --flatten-components: every package at the top level, not nested
+          # under the package that holds it.
           "$TOOLS/npm/node_modules/.bin/cyclonedx-npm" \
-            --ignore-npm-errors \
+            --ignore-npm-errors --flatten-components \
             --output-format JSON --output-file "$OUT_DIR/npm.cdx.json"
           echo "::endgroup::"
         fi
@@ -114,8 +129,9 @@ runs:
 
         if want go && [ -f go.mod ]; then
           echo "::group::CycloneDX: go (cyclonedx-gomod $CDX_GOMOD_VERSION)"
+          # -licenses: each module's licence, read from its source; without it every Go component arrives with none.
           go run "github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v$CDX_GOMOD_VERSION" \
-            mod -json -output "$OUT_DIR/go.cdx.json" .
+            mod -json -licenses -output "$OUT_DIR/go.cdx.json" .
           echo "::endgroup::"
         fi
 
@@ -130,7 +146,7 @@ runs:
         shopt -s nullglob
         BOMS=("$OUT_DIR"/*.cdx.json)
         if [ "${#BOMS[@]}" -eq 0 ]; then
-          echo "::error::No supported manifest found under '$SCAN_PATH'. Supported: package-lock.json (npm), requirements.txt / poetry.lock / Pipfile.lock (python), go.mod (go), pom.xml (maven)."
+          echo "::error::No supported manifest found under '$SCAN_PATH'. Supported: package-lock.json, yarn.lock or pnpm-lock.yaml (npm), requirements.txt / poetry.lock / Pipfile.lock (python), go.mod (go), pom.xml (maven)."
           exit 1
         fi
 
@@ -141,12 +157,14 @@ runs:
           # purl) rather than a full cyclonedx-cli merge: the ingest endpoint reads
           # name/version/purl/licenses and nothing else. Swap in `cyclonedx merge`
           # if the full document (dependency graph, per-tool metadata) is ever needed.
+          # A component nested under another is read too, and lifted to the top level.
           SBOM="$OUT_DIR/merged.cdx.json"
-          jq -s '{
+          jq -s 'def flat: .[]? | (del(.components), ((.components // []) | flat));
+          {
             bomFormat: "CycloneDX",
             specVersion: (.[0].specVersion // "1.5"),
             version: 1,
-            components: (map(.components // []) | add
+            components: (map([(.components // []) | flat]) | add
                          | unique_by(.purl // (.name + "@" + .version)))
           }' "${BOMS[@]}" > "$SBOM"
         fi
@@ -167,6 +185,9 @@ runs:
         SOURCE_INPUT: ${{ inputs.source }}
         ASSET_INPUT: ${{ inputs.asset }}
         COMPLETE_INPUT: ${{ inputs.complete }}
+        SEQUENCE: ${{ github.run_id }}
+        VALYSTRUM_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        REPOSITORY_ID: ${{ github.repository_id }}
       run: |
         set -euo pipefail
 
@@ -181,10 +202,39 @@ runs:
 
         SOURCE="${SOURCE_INPUT:-}"
         [ -z "$SOURCE" ] && SOURCE="$GITHUB_REPOSITORY"
+        # A source that is this repository is named by GitHub's own id for it too, which a rename keeps.
+        if [ "$SOURCE" = "$GITHUB_REPOSITORY" ]; then export VALYSTRUM_REPOSITORY_PROVIDER=github VALYSTRUM_REPOSITORY_ID="${REPOSITORY_ID:-}"; fi
 
         PAYLOAD="$RUNNER_TEMP/valystrum-sbom-payload.json"
         RESPONSE="$RUNNER_TEMP/valystrum-sbom-response.json"
-        jq -c --arg source "$SOURCE" --arg asset "$ASSET_INPUT" --arg complete "$COMPLETE_INPUT"           '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end) + (if $complete == "true" then {complete: true} else {} end)'           "$SBOM" > "$PAYLOAD"
+        # A complete bill carries where its run stands, so Valystrum ignores one from an older run that finishes last: the
+        # run's sequence, and the commit's time (Valystrum counts a time past its clock as now).
+        case "$SEQUENCE" in '' | *[!0-9]*) SEQUENCE="" ;; esac
+        COMMITTED_AT="$(git show -s --format=%cI HEAD 2>/dev/null || true)"
+        # And its branch beside the default branch: only a run of the default branch removes components (another branch's
+        # bill is not the source's). A scheduled run's event names no repository, so the clone's origin is asked then.
+        BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+        DEFAULT_BRANCH="${VALYSTRUM_DEFAULT_BRANCH:-}"
+        if [ -z "$DEFAULT_BRANCH" ]; then
+          DEFAULT_BRANCH="$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+          DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
+        fi
+        if [ -z "$DEFAULT_BRANCH" ]; then
+          DEFAULT_BRANCH="$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }' || true)"
+        fi
+        jq -c --arg source "$SOURCE" --arg asset "$ASSET_INPUT" --arg complete "$COMPLETE_INPUT" \
+          --arg committedAt "$COMMITTED_AT" --argjson sequence "${SEQUENCE:-null}" \
+          --arg branch "$BRANCH" --arg defaultBranch "$DEFAULT_BRANCH" \
+          '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end)
+           + (if $complete == "true" then {complete: true}
+                + (if $sequence == null then {} else {sequence: $sequence} end)
+                + (if $committedAt == "" then {} else {committedAt: $committedAt} end)
+                + (if $branch == "" then {} else {branch: $branch} end)
+                + (if $defaultBranch == "" then {} else {defaultBranch: $defaultBranch} end)
+              else {} end)
+           + ($ENV | if (.VALYSTRUM_REPOSITORY_PROVIDER // "") == "" or (.VALYSTRUM_REPOSITORY_ID // "") == "" then {}
+              else {repositoryProvider: .VALYSTRUM_REPOSITORY_PROVIDER, repositoryId: .VALYSTRUM_REPOSITORY_ID} end)' \
+          "$SBOM" > "$PAYLOAD"
 
         # Stamped HMAC-SHA256: the digest covers "<unix seconds>.<body>",
         # over the exact bytes curl sends (--data-binary is verbatim). The platform
@@ -197,7 +247,7 @@ runs:
           : > "$RESPONSE"  # curl leaves -o untouched when nothing answers: no earlier attempt's body in the error
           T=$(date +%s)
           SIGNATURE=$( { printf '%s.' "$T"; cat "$PAYLOAD"; } | openssl dgst -sha256 -hmac "$INGEST_SECRET" | awk '{print $NF}')
-          CODE=$(curl -sS \
+          CODE=$(curl -sS --max-time 120 --connect-timeout 10 \
             -o "$RESPONSE" -w '%{http_code}' \
             -X POST "$INGEST_URL" \
             -H 'content-type: application/json' \
@@ -209,12 +259,14 @@ runs:
         done
 
         if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
-          echo "::error::Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null)"
+          echo "::error::Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null | LC_ALL=C tr -c '[:print:]' '?' | sed 's/##/#%23/g; s/::/:%3A/g')"
           exit 1
         fi
 
         INGESTED=$(jq -r '.data.ingested // 0' "$RESPONSE")
         REMOVED=$(jq -r '.data.removed // 0' "$RESPONSE")
+        SKIPPED=$(jq -j '.data.skipped // empty' "$RESPONSE" | LC_ALL=C tr -c '[:print:]' '?' | sed 's/##/#%23/g; s/::/:%3A/g')
+        if [ -n "$SKIPPED" ]; then echo "::notice::Valystrum: $SKIPPED"; fi
         echo "components=$INGESTED" >> "$GITHUB_OUTPUT"
         echo "removed=$REMOVED" >> "$GITHUB_OUTPUT"
         echo "Ingested $INGESTED components into Valystrum as source '$SOURCE'; removed $REMOVED it no longer lists."
